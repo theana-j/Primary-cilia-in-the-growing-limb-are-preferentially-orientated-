@@ -1,0 +1,9 @@
+# Overview
+
+- Principal Investigator: Angus Wann
+- Researcher: Katerina Apolinova
+- Experiment: bulk RNA-seq of mouse growth plate in different loading conditions
+
+```{r, echo=FALSE}
+researcher <- "apolinova"
+```

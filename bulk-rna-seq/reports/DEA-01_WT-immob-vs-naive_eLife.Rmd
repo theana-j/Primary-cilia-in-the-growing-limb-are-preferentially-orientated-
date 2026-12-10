@@ -1,0 +1,211 @@
+---
+title: "DEA - WT immobilized vs. WT naive"
+author: "Amélie Julé"
+date: "`r Sys.Date()`"
+params:
+  condition: "wt_naive, wt_immobilized"
+  model_fit: "parametric"
+  covar: "none (model matrix less than full rank)"
+  pval_cutoff: 0.05
+  lfc_cutoff: 1
+  nes_cutoff: 1.5
+  min_nCount: 5
+  min_nSamples: 2
+  protein_only: FALSE
+  no_ribo: FALSE
+output:
+   html_document:
+      code_folding: hide
+      df_print: paged
+      highlights: pygments
+      number_sections: true
+      self_contained: true
+      theme: default
+      toc: true
+      toc_float:
+         collapsed: true
+         smooth_scroll: true
+---
+
+```{r setup, include = FALSE} 
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, error = TRUE,
+                      prompt = FALSE, cache = FALSE, tidy = FALSE)
+set.seed(123456789)
+```
+
+```{r libraries}
+library(tidyverse)
+library(data.table)
+library(knitr)
+library(DESeq2)
+library(vsn)
+library(RColorBrewer)
+library(ggpubr)
+library(ggrepel)
+library(patchwork)
+library(ComplexHeatmap)
+library(pheatmap)
+source("../scripts/dds_utils.R")
+```
+
+
+```{r header, child="_header.Rmd", eval=file.exists("_header.Rmd")}
+```
+
+
+## Report scope
+
+```{r set_contrasts}
+# IMPORTANT: order vector as factor levels
+contrast1 <- c("wt_naive", "wt_immobilized")
+
+# Concatenate as a list
+contrast_ls <- list(contrast1)
+```
+
+This report covers the differential expression analysis (DEA) contrasting mechanotypes in WT mice.
+
+```{r study_metadata}
+version_date <- "2026-12-03"
+analysis <- "WT-immobilized_vs_WT-naive"
+res_dir <- "../results/results_WT-immob-vs-WT-naive"
+```
+
+
+## Parameters
+
+In this version of the report, we use the following parameters for our analysis:
+
+- Minimum reads in at least `r params$min_nSamples` samples for a gene to be included: `r params$min_nCount`
+- Include only protein-coding genes: `r params$protein_only`
+- Exclude ribosomal protein-coding genes: `r params$no_ribo`
+- **Statistical test: _joint_ Wald test**
+- **Statistical significance: p-value < `r params$pval_cutoff`, log2 fold change (LFC) > `r params$lfc_cutoff`**
+- `DESeq2` model fit: `r params$model_fit` 
+- Covariate(s): `r params$covar` 
+
+```{r data_import}
+ls <- readRDS('../results/johnson_data_2026-12-03.RData')
+dds <- ls[[1]]; tpm <- ls[[2]]; vst <- ls[[3]]; rm(ls)
+```
+
+
+## Metadata
+
+The following samples contribute to the analyses presented in this report: 
+
+```{r}
+colData(dds)[, 1:4] |> as.tibble() |> dplyr::arrange(mechanotype)
+```
+
+```{r graphical_params, child="_graphical_params.Rmd", eval=file.exists("_graphical_params.Rmd")}
+```
+
+```{r, echo=FALSE}
+# Over-writing cols_tx, if necessary
+cols_tx <- cols_tx_only
+```
+
+**_NOTE:_ See also QC report for global sample similarity analyses.**
+
+* * *
+* * *
+* * *
+
+```{r, results = 'hide', message=FALSE}
+gc(verbose = FALSE)
+i <- 1
+```
+
+# DEA (`r i`): `r paste0(rev(contrast_ls[[i]]), collapse = " vs. ")`
+
+**With this analysis, we explore the effect of loading on GP biology.**
+
+```{r, results = 'hide', message=FALSE}
+resLFC <- resLFC0 <- read.csv(paste0('../results/results_DEA-joint_' , analysis, '_', version_date, '.csv'))
+```
+
+
+## Results {.tabset}
+
+```{r}
+tallyDEGs(resLFC, fdr = params$pval_cutoff, lfc = params$lfc_cutoff)
+```
+
+
+### Volcano plot
+
+```{r}
+## Prepare resLFC object for annotated Volcano Plot
+resLFC_tb <- annotRes(resLFC, fdr = params$pval_cutoff, lfc = params$lfc_cutoff)
+
+## Add custom genes/pathways
+resLFC_tb$annot <- as.character(resLFC_tb$DEG)
+resLFC_tb$annot <- factor(resLFC_tb$annot,
+                          levels = c('ns', 'down', 'up'))
+resLFC_tb <- resLFC_tb |> dplyr::arrange(annot)
+
+## Set min/max values for x and y axis
+y <- -log10(resLFC_tb$padj)
+ytop <- max(y[y != Inf])
+y[y == Inf] <- round(ytop/100)*100 + 2  # reset Inf to very low p-value
+ymax <- round(max(y/100)*100) + 2
+xmax <- round(max(abs(resLFC_tb$log2FoldChange), na.rm = TRUE)) + 0.2
+
+## Generate plot
+gv <- ggplot(resLFC_tb, aes(x = log2FoldChange, y = y,
+                      col = annot)) +
+  geom_point() +
+  geom_text_repel(aes(label = gene_label), col = "black", size = 3) +
+  ggtitle(analysis) +
+  xlab("log2 fold change") + xlim(-xmax, xmax) +
+  ylab("-log10 adjusted p-value") + ylim(0, ymax) +
+  theme_bw() + 
+  scale_color_manual(values = alpha(c("grey75", 
+                                      "cornflowerblue", "indianred1"), 0.5))
+gv
+
+## Store annotated dataset for *all* genes (not only those with padj not NA)
+resLFC <- plyr::join(as_tibble(resLFC), resLFC_tb, type = "left",
+                     by = intersect(names(as_tibble(resLFC)),
+                                    names(resLFC_tb)))
+resLFC_ls[[i]] <- resLFC
+```
+
+
+### Top DEGs (TPM)
+
+Here, we've plotted the abundance (transcript per million counts) of the top most significantly differentially expressed genes (DEG) in each sample.
+
+```{r, fig.width=9}
+# Extract top signif DEG from resLFC
+N <- 20
+rankLFC <- resLFC_tb |> dplyr::arrange(padj)
+top_ensembl <- rankLFC$ensembl_id[1:N]
+
+plotTPM(tpm, top_ensembl,
+        rowData(dds), colData(dds),
+        group_levels = levels(colData(dds)$group),
+        colours = cols_tx0)
+```
+
+## GSEA {.tabset}
+
+```{r, child="_GSEA_clusterProfiler.Rmd", eval=file.exists("_GSEA_clusterProfiler.Rmd")}
+```
+
+## ORA {.tabset}
+
+```{r, child="_ORA_gsFisher.Rmd", eval=file.exists("_ORA_gsFisher.Rmd")}
+```
+
+
+# R session info
+
+```{r}
+img <- paste0("../results/results_DEA-eLife_", analysis, "_", Sys.Date(), ".RData")
+save.image(img)
+#load(img)
+sessionInfo()
+```
+

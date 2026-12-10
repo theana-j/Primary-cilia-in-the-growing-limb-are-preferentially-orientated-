@@ -1,0 +1,301 @@
+
+```{r}
+library(gsfisher)
+```
+
+To get a sense of which biological pathways/terms are altered by our treatment, we can perform an over-representation analysis (ORA). This analysis uses a simple Fisher's test to determine whether our differentially expressed genes (DEGs) are enriched in genes belonging to specific pathways/terms when contrasted to a background list of genes (= all genes tested in the corresponding DEA).
+
+```{r}
+gene_universe <- resLFC_tb |> 
+  dplyr::filter(!is.na(padj)) |> 
+  dplyr::select(ensembl_id) |>
+  as.vector() |> unlist() |> unique()
+
+up_genes <- resLFC_tb |>
+  dplyr::filter(!is.na(padj)) |>
+  dplyr::filter(padj < params$pval_cutoff) |>
+  dplyr::filter(log2FoldChange > params$lfc_cutoff) |>
+  dplyr::select(ensembl_id) |>
+  as.vector() |> unlist() |> unique()
+
+dn_genes <- resLFC_tb |>
+  dplyr::filter(!is.na(padj)) |>
+  dplyr::filter(padj < params$pval_cutoff) |>
+  dplyr::filter(log2FoldChange < -params$lfc_cutoff) |>
+  dplyr::select(ensembl_id) |>
+  as.vector() |> unlist() |> unique()
+
+if (params$lfc_cutoff == "not applicable") {
+  ora_ls <- split(df_clust_annot$ensembl_id, f = df_clust_annot$cluster_id)
+  contrast_coef <- analysis
+  #ora_ls 
+} else {
+  ora_ls <- list("up" = up_genes, "down" = dn_genes)
+  lapply(ora_ls, length)
+}
+```
+
+
+We query our results against the following databases:
+
+- [Gene Ontology](https://geneontology.org/) - biological processes (BP), cellular compartment (CC) and molecular function (MF)
+- [KEGG Pathways](https://www.genome.jp/kegg/pathway.html)
+
+**Results are filtered for pathways of reasonable size (<500 genes, to avoid generic enrichment), and significance is defined as an adjusted p-value < 0.05.**
+
+
+### GO BP
+
+```{r}
+### GO analysis
+fisherGO_ls <- list()
+
+for (i in 1:length(ora_ls)) {
+  
+  fisherGO <- runGO(
+    foreground_ids = ora_ls[[i]],
+    background_ids = gene_universe,
+    gene_id_type = c("ensembl"),
+    species = c("mm")
+  )
+  
+  fisherGO$cluster <- names(ora_ls)[i]
+  
+  fisherGO_ls[[i]] <- fisherGO
+  
+}
+fisherGO_df <- do.call(rbind.data.frame, fisherGO_ls)
+```
+
+```{r, fig.height=7, fig.width=6, out.width="75%"}
+#fisherGO_df[fisherGO_df$odds.ratio == min(fisherGO_df$odds.ratio), ]
+fisherGO_filtered <- fisherGO_df |> 
+  dplyr::filter(p.val < 0.2) |> 
+  dplyr::filter(ontology == "BP")
+
+fisherGO_filtered <- filterGenesets(fisherGO_filtered,
+                                    min_foreground_genes = 5, 
+                                    max_genes_geneset = 500,  # avoid generic enrichments
+                                    min_odds_ratio = 2,
+                                    p_col = "p.val",
+                                    padjust_method = "BH",
+                                    use_adjusted_pvalues = TRUE,
+                                    pvalue_threshold = 0.05)
+
+# save filtered results
+if (!file.exists(paste0(res_dir, "/results_ORA_GO-BP_", analysis, "_", version_date, ".csv"))) {
+  write.csv(fisherGO_filtered, row.names = FALSE,
+          file = paste0(res_dir, "/results_ORA_GO-BP_", analysis, "_", Sys.Date(), ".csv"))
+}
+
+print(paste0("Number of significantly enriched GO-BP terms: ", nrow(fisherGO_filtered)))
+
+if (nrow(fisherGO_filtered) > 0 ) {
+  
+  # display summary plot
+  fisherGO_top <- fisherGO_filtered |> 
+    group_by(cluster) |>
+    top_n(n = 10, -p.val)
+  fisherGO_top <- fisherGO_filtered |>
+    dplyr::filter(description %in% fisherGO_top$description)
+  fisherGO_top$cluster <- factor(fisherGO_top$cluster, levels = names(ora_ls))
+  
+  sampleEnrichmentDotplot(fisherGO_top,
+                          selection_col = "description",
+                          selected_genesets = unique(fisherGO_top$description), 
+                          sample_id_col = "cluster",
+                          fill_var = "odds.ratio", 
+                          maxl = 58,
+                          rotate_sample_labels = TRUE,
+                          title = "") +
+    xlab("") + theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust = 1)) +
+    ggtitle("GO-BP enrichment")
+  
+}
+```
+
+* * *
+* * *
+* * *
+
+### GO CC
+
+```{r, fig.height=7, fig.width=6, out.width="75%"}
+#fisherGO_df[fisherGO_df$odds.ratio == min(fisherGO_df$odds.ratio), ]
+fisherGO_filtered <- fisherGO_df |> 
+  dplyr::filter(p.val < 0.2) |> 
+  dplyr::filter(ontology == "CC")
+
+fisherGO_filtered <- filterGenesets(fisherGO_filtered,
+                                    min_foreground_genes = 5, 
+                                    max_genes_geneset = 500,  # avoid generic enrichments
+                                    min_odds_ratio = 2,
+                                    p_col = "p.val",
+                                    padjust_method = "BH",
+                                    use_adjusted_pvalues = TRUE,
+                                    pvalue_threshold = 0.05)
+
+# save filtered results
+if (!file.exists(paste0(res_dir, "/results_ORA_GO-CC_", analysis, "_", version_date, ".csv"))) {
+  write.csv(fisherGO_filtered, row.names = FALSE,
+          file = paste0(res_dir, "/results_ORA_GO-CC_", analysis, "_", Sys.Date(), ".csv"))
+}
+
+print(paste0("Number of significantly enriched GO-CC terms: ", nrow(fisherGO_filtered)))
+
+if (nrow(fisherGO_filtered) > 0 ) {
+  
+  # display summary plot
+  fisherGO_top <- fisherGO_filtered |> 
+    group_by(cluster) |>
+    top_n(n = 10, -p.val)
+  fisherGO_top <- fisherGO_filtered |>
+    dplyr::filter(description %in% fisherGO_top$description)
+  fisherGO_top$cluster <- factor(fisherGO_top$cluster, levels = names(ora_ls))
+  
+  sampleEnrichmentDotplot(fisherGO_top,
+                          selection_col = "description",
+                          selected_genesets = unique(fisherGO_top$description), 
+                          sample_id_col = "cluster",
+                          fill_var = "odds.ratio", 
+                          maxl = 58,
+                          rotate_sample_labels = TRUE,
+                          title = "") +
+    xlab("") + theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust = 1)) +
+    ggtitle("GO-CC enrichment")
+  
+}
+```
+
+* * *
+* * *
+* * *
+
+
+### GO MF
+
+```{r, fig.height=7, fig.width=6, out.width="75%"}
+#fisherGO_df[fisherGO_df$odds.ratio == min(fisherGO_df$odds.ratio), ]
+fisherGO_filtered <- fisherGO_df |> 
+  dplyr::filter(p.val < 0.2) |> 
+  dplyr::filter(ontology == "MF")
+
+fisherGO_filtered <- filterGenesets(fisherGO_filtered,
+                                    min_foreground_genes = 5, 
+                                    max_genes_geneset = 500,  # avoid generic enrichments
+                                    min_odds_ratio = 2,
+                                    p_col = "p.val",
+                                    padjust_method = "BH",
+                                    use_adjusted_pvalues = TRUE,
+                                    pvalue_threshold = 0.05)
+
+# save filtered results
+if (!file.exists(paste0(res_dir, "/results_ORA_GO-MF_", analysis, "_", version_date, ".csv"))) {
+  write.csv(fisherGO_filtered, row.names = FALSE,
+          file = paste0(res_dir, "/results_ORA_GO-MF_", analysis, "_", Sys.Date(), ".csv"))
+}
+
+print(paste0("Number of significantly enriched GO-MF terms: ", nrow(fisherGO_filtered)))
+
+if (nrow(fisherGO_filtered) > 0 ) {
+  
+  # display summary plot
+  fisherGO_top <- fisherGO_filtered |> 
+    group_by(cluster) |>
+    top_n(n = 10, -p.val)
+  fisherGO_top <- fisherGO_filtered |>
+    dplyr::filter(description %in% fisherGO_top$description)
+  fisherGO_top$cluster <- factor(fisherGO_top$cluster, levels = names(ora_ls))
+  
+  sampleEnrichmentDotplot(fisherGO_top,
+                          selection_col = "description",
+                          selected_genesets = unique(fisherGO_top$description), 
+                          sample_id_col = "cluster",
+                          fill_var = "odds.ratio", 
+                          maxl = 58,
+                          rotate_sample_labels = TRUE,
+                          title = "") +
+    xlab("") + theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust = 1)) +
+    ggtitle("GO-MF enrichment")
+  
+}
+```
+
+* * *
+* * *
+* * *
+
+
+### KEGG
+
+```{r}
+### KEGG analysis
+fisherKEGG_ls <- list()
+
+for (i in 1:length(ora_ls)) {
+  
+  fisherKEGG <- runKEGG(
+    foreground_ids = ora_ls[[i]],
+    background_ids = gene_universe,
+    gene_id_type = c("ensembl"),
+    species = c("mm")
+  )
+  
+  fisherKEGG$cluster <- names(ora_ls)[i]
+  
+  fisherKEGG_ls[[i]] <- fisherKEGG
+  
+}
+fisherKEGG_df <- do.call(rbind.data.frame, fisherKEGG_ls)
+
+#fisherKEGG_df[fisherKEGG_df$odds.ratio == min(fisherKEGG_df$odds.ratio), ]
+fisherKEGG_filtered <- fisherKEGG_df |> 
+  dplyr::filter(p.val < 0.2)
+
+fisherKEGG_filtered <- filterGenesets(fisherKEGG_filtered,
+                                    min_foreground_genes = 5, 
+                                    max_genes_geneset = 500,  # avoid generic enrichments
+                                    min_odds_ratio = 2,
+                                    p_col = "p.val",
+                                    padjust_method = "BH",
+                                    use_adjusted_pvalues = TRUE,
+                                    pvalue_threshold = 0.05)
+
+# save filtered results
+if (!file.exists(paste0(res_dir, "/results_ORA_KEGG_", analysis, "_", version_date, ".csv"))) {
+  write.csv(fisherKEGG_filtered, row.names = FALSE,
+          file = paste0(res_dir, "/results_ORA_KEGG_", analysis, "_", Sys.Date(), ".csv"))
+}
+
+print(paste0("Number of significantly enriched KEGG pathways: ", nrow(fisherKEGG_filtered)))
+```
+
+```{r, fig.height=7, fig.width=6, out.width="75%"}
+if (nrow(fisherKEGG_filtered) > 0 ) {
+
+  # display summary plot
+  fisherKEGG_top <- fisherKEGG_filtered |> 
+    group_by(cluster) |>
+    top_n(n = 10, -p.val)
+  fisherKEGG_top <- fisherKEGG_filtered |>
+    dplyr::filter(description %in% fisherKEGG_top$description)
+  fisherKEGG_top$cluster <- factor(fisherKEGG_top$cluster, levels = names(ora_ls))
+  
+  sampleEnrichmentDotplot(fisherKEGG_top,
+                          selection_col = "description",
+                          selected_genesets = unique(fisherKEGG_top$description), 
+                          sample_id_col = "cluster",
+                          fill_var = "odds.ratio", 
+                          maxl = 80,
+                          rotate_sample_labels = TRUE,
+                          title = "") +
+    xlab("") + theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust = 1)) +
+    ggtitle("KEGG enrichment")
+
+}
+```
+
+* * *
+* * *
+* * *
+

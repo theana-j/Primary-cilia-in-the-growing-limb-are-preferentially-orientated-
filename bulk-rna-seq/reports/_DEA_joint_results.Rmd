@@ -1,0 +1,188 @@
+
+Now that we have reviewed our dataset and model fit, we are ready to extract its results, here for `r print(text_contrast)`.
+
+After applying `DESeq2::DESeq()` to calculate log2 fold change (LFC) values and test for the statistical significance of differentially expressed genes (DEGs) using a Wald test, we apply a correction to estimated LFC values using `DESeq2::lfcShrink()`. This shrinkage of LFC values enables to correct for spurious variations in estimated LFC for genes that have different baseline expression levels.
+
+Here, we used the [`ashr` shrinkage estimator](https://doi.org/10.1093/biostatistics/kxw041).
+
+```{r}
+#res <- results(dds)
+resLFC <- lfcShrink(dds, contrast = dds_contrast, type = "ashr")
+
+# OPTIONAL: store "raw" DESeq2 log2 fold change values
+resLFC$lfcRaw <- results(dds, contrast = dds_contrast)$log2FoldChange
+resLFC <- resLFC[, c(1:2, ncol(resLFC), 3:(ncol(resLFC) - 1))]
+
+# Add gene annotations to resLFC object
+if ( all(rownames(rowData(dds)) == rownames(resLFC)) ) {  # expect TRUE
+  resLFC$ensembl_id <- rowData(dds)$ensembl_id
+  resLFC$gene <- rowData(dds)$gene
+  resLFC$entrez_id <- rowData(dds)$entrez_id
+  resLFC$gene_biotype <- rowData(dds)$gene_biotype
+}  
+
+# Save results
+if (!file.exists(paste0(res_dir, "/", researcher, "_results_DEA-joint_", gsub(" ", "-", text_contrast,), "_", version_date, ".csv"))) {
+  write.csv(resLFC, row.names = FALSE,
+          file = paste0(res_dir, "/", researcher, "_results_DEA-joint_",  gsub(" ", "-", text_contrast,), "_", Sys.Date(), ".csv"))
+}
+resLFC_ls[[i]] <- resLFC
+
+# Count tested and significant genes
+tested_genes <- resLFC[!is.na(resLFC$padj), c("gene", "log2FoldChange", "padj")]
+N <- nrow(tested_genes)
+signif_genes <- tested_genes[(tested_genes$padj < params$pval_cutoff) & (abs(tested_genes$log2FoldChange) > params$lfc_cutoff), ]
+
+print(paste0("Tested genes: ", N, 
+             "; Differentially expressed genes (DEGs): ", nrow(signif_genes),
+             " (p-value < ", params$pval_cutoff, 
+             ", |log2 fold change| > ", params$lfc_cutoff, 
+             "); Upregulated: ", sum(signif_genes$log2FoldChange > 0),
+             "; Downregulated: ", sum(signif_genes$log2FoldChange < 0)
+             ))
+```
+
+
+### Volcano plot
+
+This Volcano plot represents the p-value as a function of the estimated LFC. The top genes (most significantly different) are annotated.
+
+```{r}
+## Prepare resLFC object for annotated Volcano Plot
+resLFC_tb <- as_tibble(resLFC) |> 
+  dplyr::filter(!is.na(padj)) |> dplyr::arrange(padj) |> # sort by p-adjusted value
+  mutate(signif = (padj < params$pval_cutoff & abs(log2FoldChange) > params$lfc_cutoff))  # add logical vector for significance
+
+resLFC_tb$DEG <- "not significant"
+resLFC_tb$DEG[resLFC_tb$signif & resLFC_tb$log2FoldChange > 0] <- "upregulated"
+resLFC_tb$DEG[resLFC_tb$signif & resLFC_tb$log2FoldChange < 0] <- "downregulated"
+resLFC_tb$DEG <- factor(resLFC_tb$DEG, levels = c("not significant", "downregulated", "upregulated"))
+
+## Add names of top/selected genes
+resLFC_tb$gene_label <- ""  # generate empty label columns
+resLFC_tb <- resLFC_tb |> dplyr::arrange(log2FoldChange)
+resLFC_tb$gene_label[1:12] <- resLFC_tb$gene[1:12]
+resLFC_tb <- resLFC_tb |> dplyr::arrange(desc(log2FoldChange))
+resLFC_tb$gene_label[1:12] <- resLFC_tb$gene[1:12]
+resLFC_tb <- resLFC_tb |> dplyr::arrange(padj)
+resLFC_tb$gene_label[1:12] <- resLFC_tb$gene[1:12]
+# Reminder: if too many are used, plotting may crash!
+resLFC_tb <- resLFC_tb |> dplyr::arrange(DEG)
+
+## Set min/max values for x and y axis
+y <- -log10(resLFC_tb$padj)
+ytop <- max(y[y != Inf])
+y[y == Inf] <- round(ytop/100)*100 + 20  # reset Inf to very low p-value
+ymax <- round(max(y/100)*100) + 10
+xmax <- round(max(abs(resLFC_tb$log2FoldChange), na.rm = TRUE)) + 0.2
+
+## Generate plot
+ggplot(resLFC_tb, aes(x = log2FoldChange, y = y,
+                      col = DEG)) +
+  geom_point() +
+  geom_text_repel(aes(label = gene_label), col = "black", size = 3) +
+  ggtitle(text_contrast) +
+  xlab("log2 fold change") + xlim(-xmax, xmax) +
+  ylab("-log10 adjusted p-value") + ylim(0, ymax) +
+  theme_bw() + 
+  scale_color_manual(values = alpha(c("grey75", "cornflowerblue", "indianred1", "blue3", "red3"), 0.5))
+
+## Store annotated dataset for *all* genes
+resLFC <- plyr::join(as_tibble(resLFC), resLFC_tb, type = "left",
+                     by = intersect(names(as_tibble(resLFC)),
+                                    names(resLFC_tb)))
+resLFC_ls[[i]] <- resLFC
+```
+
+* * *
+
+
+### Heatmap (vst)
+
+**Hierarchical clustering heatmap**: Genes (rows) and samples (columns) are clustered based on their correlation in transformed (vst) expression values. Gene expression values are displayed as z-scores (deviation from the mean expression value across all samples); for readability, the color-scale is capped at +/-2.
+
+```{r}
+# OPTIONAL: Hide samples that did not contribute to this contrast:
+#groups <- gsub("group_", "", unlist(strsplit(contrast_coef, "_vs_")))
+#sample_subset <- colnames(dds)[colData(dds)$group %in% groups]
+mat <- assay(vst)#[, colnames(vst) %in% sample_subset]
+
+mat  <- mat[ rownames(signif_genes), ]#; sum(is.na(mat))
+rownames(mat) <- rowData(vst[ rownames(signif_genes), ])$ensembl_id
+centered_mat <- (mat - rowMeans(mat)) / apply(mat, 1, sd, na.rm = TRUE)
+
+# Gene expression distance matrix (Pearson's correlation)
+gene_cor_mat <- WGCNA::cor(t(mat))  # WGCNA implementation is faster
+gene_dist <- as.dist(1 - gene_cor_mat)
+
+# Sample distance matrix (Pearson's correlation)
+sample_cor_mat <- WGCNA::cor(mat)
+sample_dist <- as.dist(1 - sample_cor_mat)
+```
+
+```{r}
+pheatmap(centered_mat,
+         color = hm_cols, breaks = scaleBreaks,
+         border_color = NA,
+         clustering_distance_rows = gene_dist,
+         clustering_distance_cols = sample_dist,
+         #cutree_rows = 2,
+         #cutree_cols = 2, 
+         annotation_col = ph_annot,
+         annotation_names_col = FALSE,
+         annotation_colors = ph_colors,
+         show_rownames = FALSE
+         )
+```
+
+* * *
+
+
+### Top DEGs (TPM)
+
+Here, we've plotted the abundance (transcript per million counts) of the top 12 most significantly differentially expressed genes (DEG) in each sample.
+
+```{r, fig.width=8.75}
+# Extract top DEG from resLFC
+N <- 20
+rankLFC <- resLFC_tb |> dplyr::arrange(padj)
+top_ensembl <- rankLFC$ensembl_id[1:N]
+top_genes <- rankLFC$gene[1:N]
+
+# Extract matching TPM values from matrix
+
+mat <- tpm[, colnames(tpm) %in% colnames(dds)]  # using dds to display tpm values in contrasted samples only, or dds0 to retrieve data from all groups
+
+top_mat <- mat[rownames(mat) %in% top_ensembl, ]
+top_mat <- top_mat[top_ensembl, ]
+if( all(rownames(top_mat) == top_ensembl) ) {
+  rownames(top_mat) <- top_genes
+}
+
+# Convert matrix to long data frame for ggplot2
+df <- data.frame(top_mat); df$gene <- rownames(top_mat)
+df <- melt(setDT(df), id.vars = c("gene"), 
+           variable.name = "sample_id")
+df$sample <- gsub("\\.", "+", df$sample)  # convert back special characters
+
+# Retrieve grouping variable
+df <- plyr::join(df, as.data.frame(colData(dds0)[, c("sample_id", "group")]))
+df$group <- factor(as.character(df$group),
+                   levels = c(cond_vector))
+
+# Set min/max of y-axis
+ymax <- ceiling(max(df$value)/10)*10 + 2
+ymin <- floor(min(df$value)/2)*2 - 2
+
+# Generate plot
+g <- ggplot(df, aes(y = value, x = group, col = group)) +
+  geom_jitter(height = 0, width = 0.15) +
+  facet_wrap(~ gene, scales = "free")
+g + ylab("normalized expression level (TPM)") +
+  #ylim(ymin, ymax) +
+  theme(legend.position = "right", 
+        axis.text.x = element_blank()) +
+  scale_color_manual(values = c(cols_tx))
+```
+
+* * *

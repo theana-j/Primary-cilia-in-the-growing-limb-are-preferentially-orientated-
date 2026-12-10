@@ -1,0 +1,485 @@
+
+```{r}
+library(clusterProfiler)
+```
+
+To get a sense of which biological pathways/terms are altered by our treatment, we can perform a geneset enrichment analysis (GSEA). All genes that were tested in the differential expression analysis above are ranked by log2 fold change (LFC) values after `ashr` correction, and used as input to `clusterProfiler`. 
+
+```{r}
+# Define ranked gene list
+resLFC_filtered <- resLFC |> 
+  dplyr::filter(!is.na(padj)) |>
+  dplyr::filter(!is.na(log2FoldChange)) |>
+  #dplyr::filter(pvalue <= 0.95) |>
+  dplyr::arrange(padj) |>  # for potential ties
+  dplyr::arrange(desc(log2FoldChange))
+orderedLFC <- resLFC_filtered$log2FoldChange
+names(orderedLFC) <- resLFC_filtered$ensembl_id
+print(paste0("Number of genes included in GSEA: ", length(orderedLFC)))
+
+# using entrez_ids (for KEGG)
+resLFC_filtered <- resLFC_filtered |> dplyr::arrange(desc(abs(log2FoldChange)))
+orderedLFC_entrez <- resLFC_filtered$log2FoldChange[!is.na(resLFC_filtered$entrez_id)]
+names(orderedLFC_entrez) <- resLFC_filtered$entrez_id[!is.na(resLFC_filtered$entrez_id)]
+orderedLFC_entrez <- orderedLFC_entrez[!duplicated(names(orderedLFC_entrez))] # keeping highest absolute LFC for duplicate entrez IDs
+orderedLFC_entrez <- sort(orderedLFC_entrez, decreasing = TRUE)
+```
+
+
+We query our results against the following databases:
+
+- [Gene Ontology](https://geneontology.org/) - biological processes (BP), cellular compartment (CC) and molecular function (MF)
+- [KEGG Pathways](https://www.genome.jp/kegg/pathway.html)
+
+**Results are filtered for pathways of reasonable size (10-500 genes, to avoid generic enrichment), and significance is defined as an adjusted p-value < 0.05 and a normalized enrichment score (absolute value) |NES| > `r params$nes_cutoff`.**
+
+
+### GO BP
+
+```{r}
+# Run GSEA
+#?gseGO
+gc(verbose = FALSE)
+gseaGO <- gseGO(orderedLFC, ont = "BP", 
+                OrgDb = "org.Mm.eg.db", keyType = "ENSEMBL", 
+                minGSSize = 10, maxGSSize = 500,
+                pvalueCutoff = 0.2)
+#gseaGO@result
+#ridgeplot(gseaGO, showCategory = 10)
+
+if (!is.null(gseaGO)) {
+  # Convert ensembl_ids to gene
+  ensembl_ids_ls <- strsplit(gseaGO@result$core_enrichment, "\\/")
+  gene_ids_ls <- list()
+  for (j in 1:length(ensembl_ids_ls)) {
+    gene_ids <- rowData(dds)$gene[rowData(dds)$ensembl_id %in% ensembl_ids_ls[[j]]]
+    gene_ids_ls[[j]] <- paste0(gene_ids, collapse = ", ")
+  }
+  df <- do.call(rbind.data.frame, gene_ids_ls)
+  names(df) <- "core_enrichment_genes"
+  gseaGO_res <- gseaGO@result |> 
+    mutate(core_enrichment_genes = df$core_enrichment_genes)
+  
+  # Filter results (without simplification)
+  gseaGO_filtered <- gseaGO_res |>
+    dplyr::filter(abs(NES) > params$nes_cutoff) |> 
+    dplyr::filter(p.adjust < 0.05) |> 
+    dplyr::arrange(desc(abs(NES))) |> 
+    dplyr::arrange(p.adjust)
+  
+  # save results
+  if (!file.exists(paste0(res_dir, "/results_GSEA_GO-BP_", analysis, "_", version_date, ".csv"))) {
+    write.csv(gseaGO_filtered, row.names = FALSE,
+            file = paste0(res_dir, "/results_GSEA_GO-BP_", analysis, "_", Sys.Date(), ".csv"))
+  }
+  
+  print(paste0("Number of significantly enriched GO-BP terms after filtering: ", nrow(gseaGO_filtered)))
+  
+  ### Simplifying results by looking for semantic similarity ###
+  gseaGOs <- simplify(gseaGO, cutoff = 0.8, 
+                    by = "p.adjust", select_fun = min,
+                    measure = "Wang")
+  
+  # Convert ensembl_ids to gene
+  ensembl_ids_ls <- strsplit(gseaGOs@result$core_enrichment, "\\/")
+  gene_ids_ls <- list()
+  for (j in 1:length(ensembl_ids_ls)) {
+    gene_ids <- rowData(dds)$gene[rowData(dds)$ensembl_id %in% ensembl_ids_ls[[j]]]
+    gene_ids_ls[[j]] <- paste0(gene_ids, collapse = ", ")
+  }
+  df <- do.call(rbind.data.frame, gene_ids_ls)
+  names(df) <- "core_enrichment_genes"
+  gseaGOs_res <- gseaGOs@result |> 
+    mutate(core_enrichment_genes = df$core_enrichment_genes)
+
+  # Filter results (after simplification)
+  gseaGOs_filtered <- gseaGOs_res |>
+    dplyr::filter(abs(NES) > params$nes_cutoff) |> 
+    dplyr::filter(p.adjust < 0.05) |> 
+    dplyr::arrange(desc(abs(NES))) |> 
+    dplyr::arrange(p.adjust)
+  
+  # save simplified results
+  if (!file.exists(paste0(res_dir, "/results-simplified_GSEA_GO-BP_", analysis, "_", version_date, ".csv"))) {
+    write.csv(gseaGOs_filtered, row.names = FALSE,
+            file = paste0(res_dir, "/results-simplified_GSEA_GO-BP_", analysis, "_", Sys.Date(), ".csv"))
+  }
+  
+  print(paste0("Number of significantly enriched GO-BP terms (after removing terms sharing similar genes, keeping only the most significant term): ", nrow(gseaGOs_filtered)))
+
+  
+  if (nrow(gseaGO_filtered) > 0) {
+
+    # Select pathways to display, e.g. 20 most significant
+    gsea_plot <- gseaGO_filtered |> slice_head(n = 20)
+    gsea_plot <- gsea_plot |> dplyr::arrange(NES)
+    gsea_plot$Description <- factor(gsea_plot$Description, levels = gsea_plot$Description)
+    
+    range(gsea_plot$NES); xmax <- ceiling(max(abs(range(gsea_plot$NES))))
+    ggplot(
+      gsea_plot,
+      aes(
+        x = NES,
+        y = Description,
+        size = setSize,
+        colour = NES
+      )
+    ) +
+      geom_point() +
+      scale_colour_gradient2(
+        low = "blue2",
+        mid = "whitesmoke",
+        high = "red3",
+        midpoint = 0
+      ) +
+      geom_vline(xintercept = 0, linetype = 'dashed', col = 'grey60') +
+      coord_cartesian(xlim = c(-xmax, xmax)) +
+      labs(
+        x = "Normalized enrichment score (NES)",
+        y = NULL,
+        colour = "NES",
+        size = "Geneset\nsize"
+      ) +
+      theme_bw() +
+      theme(
+        panel.grid.major.y = element_blank(),
+        panel.grid.minor = element_blank()
+      )
+  }
+  
+} else {
+  
+  print("No significantly enriched GO-BP term.")
+
+}
+```
+
+* * *
+
+
+### GO CC
+
+```{r}
+gc(verbose = FALSE)
+gseaGO <- gseGO(orderedLFC, ont = "CC", 
+                OrgDb = "org.Mm.eg.db", keyType = "ENSEMBL", 
+                minGSSize = 10, maxGSSize = 500,
+                pvalueCutoff = 0.2)
+#gseaGO@result
+#ridgeplot(gseaGO, showCategory = 10)
+
+if (!is.null(gseaGO)) {
+  # Convert ensembl_ids to gene
+  ensembl_ids_ls <- strsplit(gseaGO@result$core_enrichment, "\\/")
+  gene_ids_ls <- list()
+  for (j in 1:length(ensembl_ids_ls)) {
+    gene_ids <- rowData(dds)$gene[rowData(dds)$ensembl_id %in% ensembl_ids_ls[[j]]]
+    gene_ids_ls[[j]] <- paste0(gene_ids, collapse = ", ")
+  }
+  df <- do.call(rbind.data.frame, gene_ids_ls)
+  names(df) <- "core_enrichment_genes"
+  gseaGO_res <- gseaGO@result |> 
+    mutate(core_enrichment_genes = df$core_enrichment_genes)
+  
+  # Filter results
+  gseaGO_filtered <- gseaGO_res |>
+    dplyr::filter(abs(NES) > params$nes_cutoff) |> 
+    dplyr::filter(p.adjust < 0.05) |> 
+    dplyr::arrange(desc(abs(NES))) |> 
+    dplyr::arrange(p.adjust)
+  
+  # save results
+  if (!file.exists(paste0(res_dir, "/results_GSEA_GO-CC_", analysis, "_", version_date, ".csv"))) {
+    write.csv(gseaGO_filtered, row.names = FALSE,
+            file = paste0(res_dir, "/results_GSEA_GO-CC_", analysis, "_", Sys.Date(), ".csv"))
+  }
+  
+  print(paste0("Number of significantly enriched GO-CC terms after filtering: ", nrow(gseaGO_filtered)))
+  
+    ### Simplifying results by looking for semantic similarity ###
+  gseaGOs <- simplify(gseaGO, cutoff = 0.8, 
+                    by = "p.adjust", select_fun = min,
+                    measure = "Wang")
+  
+  # Convert ensembl_ids to gene
+  ensembl_ids_ls <- strsplit(gseaGOs@result$core_enrichment, "\\/")
+  gene_ids_ls <- list()
+  for (j in 1:length(ensembl_ids_ls)) {
+    gene_ids <- rowData(dds)$gene[rowData(dds)$ensembl_id %in% ensembl_ids_ls[[j]]]
+    gene_ids_ls[[j]] <- paste0(gene_ids, collapse = ", ")
+  }
+  df <- do.call(rbind.data.frame, gene_ids_ls)
+  names(df) <- "core_enrichment_genes"
+  gseaGOs_res <- gseaGOs@result |> 
+    mutate(core_enrichment_genes = df$core_enrichment_genes)
+
+  # Filter results (after simplification)
+  gseaGOs_filtered <- gseaGOs_res |>
+    dplyr::filter(abs(NES) > params$nes_cutoff) |> 
+    dplyr::filter(p.adjust < 0.05) |> 
+    dplyr::arrange(desc(abs(NES))) |> 
+    dplyr::arrange(p.adjust)
+  
+  # save simplified results
+  if (!file.exists(paste0(res_dir, "/results-simplified_GSEA_GO-CC_", analysis, "_", version_date, ".csv"))) {
+    write.csv(gseaGOs_filtered, row.names = FALSE,
+            file = paste0(res_dir, "/results-simplified_GSEA_GO-CC_", analysis, "_", Sys.Date(), ".csv"))
+  }
+  
+  print(paste0("Number of significantly enriched GO-CC terms (after removing terms sharing similar genes, keeping only the most significant term): ", nrow(gseaGOs_filtered)))
+
+  
+  if (nrow(gseaGO_filtered) > 0) {
+    # Select pathways to display, e.g. 20 most significant
+    gsea_plot <- gseaGO_filtered |> slice_head(n = 20)
+    gsea_plot <- gsea_plot |> dplyr::arrange(NES)
+    gsea_plot$Description <- factor(gsea_plot$Description, levels = gsea_plot$Description)
+    
+    range(gsea_plot$NES); xmax <- ceiling(max(abs(range(gsea_plot$NES))))
+    ggplot(
+      gsea_plot,
+      aes(
+        x = NES,
+        y = Description,
+        size = setSize,
+        colour = NES
+      )
+    ) +
+      geom_point() +
+      scale_colour_gradient2(
+        low = "blue2",
+        mid = "whitesmoke",
+        high = "red3",
+        midpoint = 0
+      ) +
+      geom_vline(xintercept = 0, linetype = 'dashed', col = 'grey60') +
+      coord_cartesian(xlim = c(-xmax, xmax)) +
+      labs(
+        x = "Normalized enrichment score (NES)",
+        y = NULL,
+        colour = "NES",
+        size = "Geneset\nsize"
+      ) +
+      theme_bw() +
+      theme(
+        panel.grid.major.y = element_blank(),
+        panel.grid.minor = element_blank()
+      )
+  }
+  
+} else {
+  
+  print("No significantly enriched GO-CC term.")
+
+}
+```
+
+* * *
+
+
+### GO MF
+
+```{r}
+gc(verbose = FALSE)
+gseaGO <- gseGO(orderedLFC, ont = "MF", 
+                OrgDb = "org.Mm.eg.db", keyType = "ENSEMBL", 
+                minGSSize = 10, maxGSSize = 500,
+                pvalueCutoff = 0.2)
+#gseaGO@result
+#ridgeplot(gseaGO, showCategory = 10)
+
+if (!is.null(gseaGO)) {
+  # Convert ensembl_ids to gene
+  ensembl_ids_ls <- strsplit(gseaGO@result$core_enrichment, "\\/")
+  gene_ids_ls <- list()
+  for (j in 1:length(ensembl_ids_ls)) {
+    gene_ids <- rowData(dds)$gene[rowData(dds)$ensembl_id %in% ensembl_ids_ls[[j]]]
+    gene_ids_ls[[j]] <- paste0(gene_ids, collapse = ", ")
+  }
+  df <- do.call(rbind.data.frame, gene_ids_ls)
+  names(df) <- "core_enrichment_genes"
+  gseaGO_res <- gseaGO@result |> 
+    mutate(core_enrichment_genes = df$core_enrichment_genes)
+  
+  # Filter results
+  gseaGO_filtered <- gseaGO_res |>
+    dplyr::filter(abs(NES) > params$nes_cutoff) |> 
+    dplyr::filter(p.adjust < 0.05) |> 
+    dplyr::arrange(desc(abs(NES))) |> 
+    dplyr::arrange(p.adjust)
+  
+  # save results
+  if (!file.exists(paste0(res_dir, "/results_GSEA_GO-MF_", analysis, "_", version_date, ".csv"))) {
+    write.csv(gseaGO_filtered, row.names = FALSE,
+            file = paste0(res_dir, "/results_GSEA_GO-MF_", analysis, "_", Sys.Date(), ".csv"))
+  }
+  
+  print(paste0("Number of significantly enriched GO-MF terms after filtering: ", nrow(gseaGO_filtered)))
+  
+    ### Simplifying results by looking for semantic similarity ###
+  gseaGOs <- simplify(gseaGO, cutoff = 0.8, 
+                    by = "p.adjust", select_fun = min,
+                    measure = "Wang")
+  
+  # Convert ensembl_ids to gene
+  ensembl_ids_ls <- strsplit(gseaGOs@result$core_enrichment, "\\/")
+  gene_ids_ls <- list()
+  for (j in 1:length(ensembl_ids_ls)) {
+    gene_ids <- rowData(dds)$gene[rowData(dds)$ensembl_id %in% ensembl_ids_ls[[j]]]
+    gene_ids_ls[[j]] <- paste0(gene_ids, collapse = ", ")
+  }
+  df <- do.call(rbind.data.frame, gene_ids_ls)
+  names(df) <- "core_enrichment_genes"
+  gseaGOs_res <- gseaGOs@result |> 
+    mutate(core_enrichment_genes = df$core_enrichment_genes)
+
+  # Filter results (after simplification)
+  gseaGOs_filtered <- gseaGOs_res |>
+    dplyr::filter(abs(NES) > params$nes_cutoff) |> 
+    dplyr::filter(p.adjust < 0.05) |> 
+    dplyr::arrange(desc(abs(NES))) |> 
+    dplyr::arrange(p.adjust)
+  
+  # save simplified results
+  if (!file.exists(paste0(res_dir, "/results-simplified_GSEA_GO-MF_", analysis, "_", version_date, ".csv"))) {
+    write.csv(gseaGOs_filtered, row.names = FALSE,
+            file = paste0(res_dir, "/results-simplified_GSEA_GO-MF_", analysis, "_", Sys.Date(), ".csv"))
+  }
+  
+  print(paste0("Number of significantly enriched GO-MF terms (after removing terms sharing similar genes, keeping only the most significant term): ", nrow(gseaGOs_filtered)))
+
+  
+  if (nrow(gseaGO_filtered) > 0) {
+    # Select pathways to display, e.g. 20 most significant
+    gsea_plot <- gseaGO_filtered |> slice_head(n = 20)
+    gsea_plot <- gsea_plot |> dplyr::arrange(NES)
+    gsea_plot$Description <- factor(gsea_plot$Description, levels = gsea_plot$Description)
+    
+    range(gsea_plot$NES); xmax <- ceiling(max(abs(range(gsea_plot$NES))))
+    ggplot(
+      gsea_plot,
+      aes(
+        x = NES,
+        y = Description,
+        size = setSize,
+        colour = NES
+      )
+    ) +
+      geom_point() +
+      scale_colour_gradient2(
+        low = "blue2",
+        mid = "whitesmoke",
+        high = "red3",
+        midpoint = 0
+      ) +
+      geom_vline(xintercept = 0, linetype = 'dashed', col = 'grey60') +
+      coord_cartesian(xlim = c(-xmax, xmax)) +
+      labs(
+        x = "Normalized enrichment score (NES)",
+        y = NULL,
+        colour = "NES",
+        size = "Geneset\nsize"
+      ) +
+      theme_bw() +
+      theme(
+        panel.grid.major.y = element_blank(),
+        panel.grid.minor = element_blank()
+      )
+  }
+  
+} else {
+  
+  print("No significantly enriched GO-MF term.")
+
+}
+```
+
+* * *
+
+
+### KEGG {.tabset}
+
+```{r}
+gc(verbose = FALSE)
+gseaKEGG <- gseKEGG(orderedLFC_entrez,
+                    organism = "mmu", keyType = "ncbi-geneid", 
+                    minGSSize = 10, maxGSSize = 500,
+                    pvalueCutoff = 0.2)
+#gseaKEGG@result
+#ridgeplot(gseaKEGG, showCategory = 10)
+
+if (!is.null(gseaKEGG)) {
+  # Convert ensembl_ids to gene
+  ensembl_ids_ls <- strsplit(gseaKEGG@result$core_enrichment, "\\/")
+  gene_ids_ls <- list()
+  for (j in 1:length(ensembl_ids_ls)) {
+    gene_ids <- rowData(dds)$gene[rowData(dds)$ensembl_id %in% ensembl_ids_ls[[j]]]
+    gene_ids_ls[[j]] <- paste0(gene_ids, collapse = ", ")
+  }
+  df <- do.call(rbind.data.frame, gene_ids_ls)
+  names(df) <- "core_enrichment_genes"
+  gseaKEGG_res <- gseaKEGG@result |> 
+    mutate(core_enrichment_genes = df$core_enrichment_genes)
+  
+  # Filter results
+  gseaKEGG_filtered <- gseaKEGG_res |>
+    dplyr::filter(abs(NES) > params$nes_cutoff) |> 
+    dplyr::filter(p.adjust < 0.05) |> 
+    dplyr::arrange(desc(abs(NES))) |> 
+    dplyr::arrange(p.adjust)
+  
+  # save results
+  if (!file.exists(paste0(res_dir, "/results_GSEA_KEGG_", analysis, "_", version_date, ".csv"))) {
+    write.csv(gseaKEGG_filtered, row.names = FALSE,
+            file = paste0(res_dir, "/results_GSEA_KEGG_", analysis, "_", Sys.Date(), ".csv"))
+  }
+  
+  print(paste0("Number of significantly enriched KEGG terms after filtering: ", nrow(gseaKEGG_filtered)))
+  
+  if (nrow(gseaKEGG_filtered) > 0) {
+    # Select pathways to display, e.g. 20 most significant
+    gsea_plot <- gseaKEGG_filtered |> slice_head(n = 20)
+    gsea_plot <- gsea_plot |> dplyr::arrange(NES)
+    gsea_plot$Description <- factor(gsea_plot$Description, levels = gsea_plot$Description)
+    
+    range(gsea_plot$NES); xmax <- ceiling(max(abs(range(gsea_plot$NES))))
+    ggplot(
+      gsea_plot,
+      aes(
+        x = NES,
+        y = Description,
+        size = setSize,
+        colour = NES
+      )
+    ) +
+      geom_point() +
+      scale_colour_gradient2(
+        low = "blue2",
+        mid = "whitesmoke",
+        high = "red3",
+        midpoint = 0
+      ) +
+      geom_vline(xintercept = 0, linetype = 'dashed', col = 'grey60') +
+      coord_cartesian(xlim = c(-xmax, xmax)) +
+      labs(
+        x = "Normalized enrichment score (NES)",
+        y = NULL,
+        colour = "NES",
+        size = "Geneset\nsize"
+      ) +
+      theme_bw() +
+      theme(
+        panel.grid.major.y = element_blank(),
+        panel.grid.minor = element_blank()
+      )
+  }
+  
+} else {
+  
+  print("No significantly enriched KEGG term.")
+
+}
+```
+
+* * *
+

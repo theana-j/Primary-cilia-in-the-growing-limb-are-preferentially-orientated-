@@ -1,0 +1,78 @@
+
+```{css zoom-lib-src, echo = FALSE}
+script src = "https://ajax.googleapis.com/ajax/libs/jquery/3.4.1/jquery.min.js"
+```
+
+```{js zoom-jquery, echo = FALSE}
+ $(document).ready(function() {
+    $('body').prepend('<div class=\"zoomDiv\"><img src=\"\" class=\"zoomImg\"></div>');
+    // onClick function for all plots (img's)
+    $('img:not(.zoomImg)').click(function() {
+      $('.zoomImg').attr('src', $(this).attr('src')).css({width: '100%'});
+      $('.zoomDiv').css({opacity: '1', width: 'auto', border: '1px solid white', borderRadius: '5px', position: 'fixed', top: '50%', left: '50%', marginRight: '-50%', transform: 'translate(-50%, -50%)', boxShadow: '0px 0px 50px #888888', zIndex: '50', overflow: 'auto', maxHeight: '100%'});
+    });
+    // onClick function for zoomImg
+    $('img.zoomImg').click(function() {
+      $('.zoomDiv').css({opacity: '0', width: '0%'}); 
+    });
+  });
+```
+
+
+```{r graphical_params, echo = FALSE}
+ggplot2::theme_set(theme_light(base_size = 11))
+
+opts_chunk[["set"]](
+    dev = c("png", "pdf"),
+    highlight = TRUE,
+    fig.height = 6L,
+    fig.retina = 2L,
+    fig.width = 9L)
+```
+
+```{r color_palettes}
+# Define color scales for up to 24 clusters/samples
+colsD <- RColorBrewer::brewer.pal(8, "Dark2")
+colsM <- RColorBrewer::brewer.pal(8, "Set2")
+colsL <- RColorBrewer::brewer.pal(8, "Pastel2")
+
+# Add some blues!
+colsB <- RColorBrewer::brewer.pal(9, "Blues")[c(4, 6, 8)]
+
+# Stack same colors from dark to pastel
+cols3 <- unlist(strsplit(paste(colsD, colsM, colsL, sep = "_"), "_"))
+cols2 <- c(unlist(strsplit(paste(colsD, colsM, sep = "_"), "_")), "deepskyblue2")
+
+# Study-specific color-scale
+cols_tx0 <- cols_tx <- c("grey70", "grey50", "grey30", cols2[c(2, 1)], cols2[c(8, 7)])
+cols_gn0 <- cols_gn <- c("grey50", cols2[c(1, 7)])
+cols_tx_only <- c("royalblue", "darkgoldenrod1", "violetred")
+```
+
+
+```{r}
+# Heatmap color-scale
+scaleBreaks <- seq(-2.5, 2.5, by = 0.01)
+hm_cols <- colorRampPalette(
+           c(#"darkblue", 
+             "blue2",
+             "whitesmoke",
+             "red3"#, "darkred"
+           )
+         )(length(scaleBreaks))
+
+# Create annotation data for pheatmap
+ph_annot <- as.data.frame(colData(dds)[, c("group", "genotype", 
+                                           "mechanotype", 
+                                           "exp_batch"
+                                           )])
+rownames(ph_annot) <- colData(dds)$sample_id
+
+# Fix colors of factors in pheatmap
+colGroup <- cols_tx0[1:length(levels(colData(dds)$group))]; names(colGroup) <- levels(colData(dds)$group)
+colCovar0 <- cols_gn0[1:length(levels(colData(dds)$genotype))]; names(colCovar0) <- levels(colData(dds)$genotype)
+colCovar1 <- cols_tx_only[1:length(levels(colData(dds)$mechanotype))]; names(colCovar1) <- levels(colData(dds)$mechanotype)
+colCovar2 <- c("grey50", colsM)[1:length(levels(colData(dds)$exp_batchbatch))]; names(colCovar2) <- levels(colData(dds)$exp_batchbatch)
+ph_colors <- list(group = colGroup, #genotype = colCovar0, 
+                  mechanotype = colCovar1, exp_batchbatch = colCovar2)
+```
